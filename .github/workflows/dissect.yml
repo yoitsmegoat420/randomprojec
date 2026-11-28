@@ -115,11 +115,24 @@ jobs:
 
       - name: Decompile DEX to Java
         run: |
+          set +e
+
           "$JADX_BIN" \
             --show-bad-code \
+            --verbose \
             --output-dir output/jadx \
-            input/game.apk
+            input/game.apk \
+            2>&1 | tee output/metadata/jadx-log.txt
 
+          JADX_EXIT=${PIPESTATUS[0]}
+
+          echo "JADX exit code: $JADX_EXIT"
+
+          if [ "$JADX_EXIT" -ne 0 ]; then
+            echo "JADX reported errors. See jadx-log.txt"
+            exit "$JADX_EXIT"
+          fi
+          
       - name: Extract native libraries
         run: |
           unzip -o input/game.apk \
