@@ -1,0 +1,320 @@
+name: Zombie Catchers Native C++ Dissection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dissect-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip binutils file jq
+
+      - name: Download original APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p input output/cpp
+          gh release download input \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir input
+
+          APK="$(find input -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+
+          if [ -z "$APK" ]; then
+            echo "No APK found in release input."
+            exit 1
+          fi
+
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Extract native libraries
+        run: |
+          mkdir -p extracted
+
+          unzip -q "$APK" -d extracted
+
+          find extracted/lib -type f -name '*.so' \
+            | sort > output/cpp/native-library-list.txt
+
+          echo "Found libraries:"
+          cat output/cpp/native-library-list.txt
+
+          if [ ! -s output/cpp/native-library-list.txt ]; then
+            echo "No native libraries found."
+            exit 1
+          fi
+
+      - name: Download Ghidra
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ghidra"
+
+          URL=$(gh api \
+            repos/NationalSecurityAgency/ghidra/releases/latest \
+            --jq '.assets[]
+              | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$"))
+              | .browser_download_url' \
+            | head -n 1)
+
+          if [ -z "$URL" ]; then
+            echo "Could not find the Ghidra release archive."
+            exit 1
+          fi
+
+          wget -q "$URL" -O "$RUNNER_TEMP/ghidra.zip"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" \
+            -d "$RUNNER_TEMP/ghidra"
+
+          GHIDRA_DIR=$(find "$RUNNER_TEMP/ghidra" \
+            -mindepth 1 -maxdepth 1 -type d | head -n 1)
+
+          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+          echo "Ghidra installed: $GHIDRA_DIR"
+
+      - name: Create Ghidra decompiler script
+        run: |
+          mkdir -p scripts
+
+          cat > scripts/ExportDecomp.java <<'EOF'
+          // Export Ghidra's reconstructed C-like pseudocode
+          // for every function in the currently imported program.
+
+          import ghidra.app.decompiler.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
+
+          public class ExportDecomp extends GhidraScript {
+
+              @Override
+              protected void run() throws Exception {
+
+                  String[] args = getScriptArgs();
+
+                  if (args.length < 1) {
+                      printerr("Missing output filename.");
+                      return;
+                  }
+
+                  File output = new File(args[0]);
+                  output.getParentFile().mkdirs();
+
+                  DecompInterface decompiler =
+                      new DecompInterface();
+
+                  decompiler.openProgram(currentProgram);
+
+                  FunctionManager manager =
+                      currentProgram.getFunctionManager();
+
+                  int total = 0;
+                  int successful = 0;
+                  int failed = 0;
+
+                  try (PrintWriter writer =
+                      new PrintWriter(new BufferedWriter(
+                          new FileWriter(output)))) {
+
+                      writer.println(
+                          "Ghidra reconstructed pseudocode"
+                      );
+
+                      writer.println(
+                          "Program: " +
+                          currentProgram.getName()
+                      );
+
+                      writer.println(
+                          "This is not original C++ source."
+                      );
+
+                      writer.println(
+                          "================================"
+                      );
+
+                      for (Function function :
+                          manager.getFunctions(true)) {
+
+                          monitor.checkCancelled();
+                          total++;
+
+                          writer.println();
+                          writer.println(
+                              "/* ================================= */"
+                          );
+
+                          writer.println(
+                              "/* Function: " +
+                              function.getName() + " */"
+                          );
+
+                          writer.println(
+                              "/* Address: " +
+                              function.getEntryPoint() + " */"
+                          );
+
+                          writer.println(
+                              "/* Signature: " +
+                              function.getSignature() + " */"
+                          );
+
+                          DecompileResults result =
+                              decompiler.decompileFunction(
+                                  function, 60, monitor
+                              );
+
+                          if (result != null &&
+                              result.decompileCompleted() &&
+                              result.getDecompiledFunction() != null) {
+
+                              writer.println(
+                                  result.getDecompiledFunction().getC()
+                              );
+
+                              successful++;
+
+                          } else {
+
+                              writer.println(
+                                  "/* Decompilation failed: " +
+                                  (result == null
+                                    ? "No result"
+                                    : result.getErrorMessage())
+                                  + " */"
+                              );
+
+                              failed++;
+                          }
+                      }
+
+                      writer.println();
+                      writer.println(
+                          "/* ================================= */"
+                      );
+
+                      writer.println(
+                          "/* Total functions: " + total + " */"
+                      );
+
+                      writer.println(
+                          "/* Successful: " + successful + " */"
+                      );
+
+                      writer.println(
+                          "/* Failed: " + failed + " */"
+                      );
+                  }
+
+                  decompiler.dispose();
+
+                  println("Functions found: " + total);
+                  println("Decompiled: " + successful);
+                  println("Failed: " + failed);
+              }
+          }
+          EOF
+
+      - name: Analyze and decompile native libraries
+        run: |
+          set -uo pipefail
+
+          ANALYZE="$GHIDRA_DIR/support/analyzeHeadless"
+          PROJECTS="$RUNNER_TEMP/ghidra-projects"
+
+          mkdir -p "$PROJECTS"
+
+          while IFS= read -r LIB; do
+
+            REL="${LIB#extracted/}"
+            NAME=$(echo "$REL" | tr '/.' '__')
+            OUT="output/cpp/$NAME"
+
+            mkdir -p "$OUT"
+
+            echo "======================================"
+            echo "Analyzing: $REL"
+            echo "======================================"
+
+            file "$LIB" > "$OUT/file-info.txt"
+
+            readelf -h "$LIB" \
+              > "$OUT/elf-header.txt" 2>&1 || true
+
+            readelf -Ws "$LIB" \
+              > "$OUT/symbols.txt" 2>&1 || true
+
+            nm -C "$LIB" \
+              > "$OUT/demangled-symbols.txt" 2>&1 || true
+
+            strings -n 4 "$LIB" \
+              > "$OUT/strings.txt" 2>&1 || true
+
+            PROJECT_NAME="project_$NAME"
+
+            if timeout 40m "$ANALYZE" \
+              "$PROJECTS" "$PROJECT_NAME" \
+              -import "$LIB" \
+              -overwrite \
+              -analysisTimeoutPerFile 1800 \
+              -scriptPath scripts \
+              -postScript ExportDecomp.java \
+                "$GITHUB_WORKSPACE/$OUT/decompiled.c"; then
+
+              echo "Ghidra completed: $REL"
+
+            else
+
+              echo "Ghidra failed or timed out: $REL" \
+                | tee "$OUT/ghidra-error.txt"
+
+            fi
+
+            rm -rf "$PROJECTS/$PROJECT_NAME.gpr"
+            rm -rf "$PROJECTS/$PROJECT_NAME.rep"
+
+          done < output/cpp/native-library-list.txt
+
+      - name: Generate dissection report
+        if: always()
+        run: |
+          {
+            echo "Zombie Catchers Native Dissection"
+            echo "================================="
+            echo "APK: $APK"
+            echo "Date: $(date -u)"
+            echo
+            echo "Libraries:"
+            cat output/cpp/native-library-list.txt
+            echo
+            echo "Generated files:"
+            find output/cpp -type f | sort
+          } > output/cpp/REPORT.txt
+
+      - name: Upload separate C++ dissection artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zombie-catchers-cpp-dissection
+          path: output/cpp/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+          
