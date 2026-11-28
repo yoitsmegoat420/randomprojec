@@ -115,11 +115,10 @@ jobs:
 
       - name: Decompile DEX to Java
         run: |
-          set +e
-
           "$JADX_BIN" \
             --show-bad-code \
-            --verbose \
+            --no-imports \
+            --no-inline-anonymous \
             --output-dir output/jadx \
             input/game.apk \
             2>&1 | tee output/metadata/jadx-log.txt
@@ -129,7 +128,7 @@ jobs:
           echo "JADX exit code: $JADX_EXIT"
 
           if [ "$JADX_EXIT" -ne 0 ]; then
-            echo "JADX reported errors. See jadx-log.txt"
+            echo "JADX encountered decompilation errors."
             exit "$JADX_EXIT"
           fi
           
