@@ -1,0 +1,142 @@
+name: Zombie Catchers APK Dissection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dissect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            apktool \
+            unzip \
+            file \
+            binutils \
+            python3 \
+            wget
+
+      - name: Download APK from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p input
+          gh release download input \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir input
+
+          APK=$(find input -maxdepth 1 -type f -name '*.apk' | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: No APK found in release tagged 'input'"
+            exit 1
+          fi
+
+          mv "$APK" input/game.apk
+
+          echo "APK downloaded:"
+          ls -lh input/game.apk
+          sha256sum input/game.apk
+
+      - name: Prepare output folders
+        run: |
+          mkdir -p output/{apktool,jadx,native,metadata,strings}
+
+      - name: APK metadata
+        run: |
+          file input/game.apk > output/metadata/file-info.txt
+          sha256sum input/game.apk > output/metadata/sha256.txt
+          unzip -l input/game.apk > output/metadata/apk-file-list.txt
+          unzip -q input/game.apk -d output/raw
+
+      - name: Decode APK resources with APKTool
+        run: |
+          apktool d -f input/game.apk \
+            -o output/apktool
+
+      - name: Download JADX
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p tools/jadx
+          gh release download \
+            --repo skylot/jadx \
+            --latest \
+            --pattern "jadx-*.zip" \
+            --dir tools/jadx
+
+          unzip -q tools/jadx/*.zip -d tools/jadx
+          chmod +x tools/jadx/bin/jadx
+
+      - name: Decompile DEX to Java
+        run: |
+          tools/jadx/bin/jadx \
+            --show-bad-code \
+            --output-dir output/jadx \
+            input/game.apk
+
+      - name: Extract native libraries
+        run: |
+          unzip -o input/game.apk \
+            'lib/*/*.so' \
+            -d output/native
+
+      - name: Analyze native libraries
+        run: |
+          find output/native -name '*.so' -type f |
+          while read -r LIB; do
+            NAME=$(basename "$LIB")
+
+            file "$LIB" \
+              > "output/metadata/${NAME}.file.txt"
+
+            readelf -h "$LIB" \
+              > "output/metadata/${NAME}.elf-header.txt" || true
+
+            readelf -Ws "$LIB" \
+              > "output/metadata/${NAME}.symbols.txt" || true
+
+            strings -n 4 "$LIB" \
+              > "output/strings/${NAME}.strings.txt"
+
+            objdump -d "$LIB" \
+              > "output/metadata/${NAME}.disassembly.txt" || true
+          done
+
+      - name: Create searchable keyword report
+        run: |
+          grep -RniE \
+            'cash|money|gold|currency|premium|plutonium|price|cost|upgrade|reward|zombie|machine|level|unlock|meal|juice|production|speed|capacity|refill|ammo|weapon' \
+            output/jadx \
+            output/strings \
+            output/apktool \
+            > output/metadata/keyword-hits.txt || true
+
+      - name: Package analysis results
+        run: |
+          zip -qr analysis-bundle.zip output
+
+      - name: Upload analysis artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zombie-catchers-analysis
+          path: analysis-bundle.zip
+          retention-days: 14
+          compression-level: 1
+          
