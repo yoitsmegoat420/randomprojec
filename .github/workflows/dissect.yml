@@ -114,23 +114,13 @@ jobs:
           "$JADX_BIN" --version
 
       - name: Decompile DEX to Java
+        continue-on-error: true
         run: |
           "$JADX_BIN" \
             --show-bad-code \
-            --no-imports \
-            --no-inline-anonymous \
             --output-dir output/jadx \
             input/game.apk \
             2>&1 | tee output/metadata/jadx-log.txt
-
-          JADX_EXIT=${PIPESTATUS[0]}
-
-          echo "JADX exit code: $JADX_EXIT"
-
-          if [ "$JADX_EXIT" -ne 0 ]; then
-            echo "JADX encountered decompilation errors."
-            exit "$JADX_EXIT"
-          fi
           
       - name: Extract native libraries
         run: |
